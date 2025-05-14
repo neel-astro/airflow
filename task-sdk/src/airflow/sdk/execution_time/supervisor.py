@@ -535,9 +535,20 @@ class WatchedSubprocess:
             forward_to_log(loggers, chan=channel, level=log_level), on_close=self._on_socket_closed
         )
 
-    def _on_socket_closed(self):
+    def _on_socket_closed(self, sock=None):
         # We want to keep servicing this process until we've read up to EOF from all the sockets.
+        old_count = self._num_open_sockets
         self._num_open_sockets -= 1
+        
+        # Log which socket was closed for better debugging
+        socket_id = id(sock) if sock else "unknown"
+        log.info(
+            "Socket closed", 
+            socket_id=socket_id,
+            was_open=old_count, 
+            now_open=self._num_open_sockets, 
+            pid=self.pid
+        )
 
     def send_msg(self, msg: BaseModel, **dump_opts):
         """Send the given pydantic message to the subprocess at once by encoding it and adding a line break."""
@@ -698,11 +709,13 @@ class WatchedSubprocess:
                 need_more = socket_handler(key.fileobj)
             except BrokenPipeError:
                 need_more = False
+                self._on_socket_closed(None)
 
             # If the handler signals that the file object is no longer needed (EOF, closed, etc.)
             # unregister it from the selector to stop monitoring; `wait()` blocks until all selectors
             # are removed.
             if not need_more:
+                log.info("Socket closed", pid=self.pid, fd=key.fileobj.fileno())
                 self.selector.unregister(key.fileobj)
                 key.fileobj.close()  # type: ignore[union-attr]
 
@@ -876,12 +889,39 @@ class ActivitySubprocess(WatchedSubprocess):
         - Processes events triggered on the monitored file objects, such as data availability or EOF.
         - Sends heartbeats to ensure the process is alive and checks if the subprocess has exited.
         """
+        # Add a safety timeout mechanism
+        max_terminate_wait = 60.0  # 60 seconds timeout
+        process_exit_time = None
         while self._exit_code is None or self._num_open_sockets > 0:
+            # Track when process exits to enforce timeout on sockets closing
+            if self._exit_code is not None and process_exit_time is None:
+                process_exit_time = time.monotonic()
+                log.info("Process exited, waiting for sockets to close", 
+                        num_open_sockets=self._num_open_sockets,
+                        pid=self.pid)
+            
+            # Safety timeout - if process exited but sockets haven't closed within timeout
+            if process_exit_time and time.monotonic() - process_exit_time > max_terminate_wait:
+                log.warning("Timeout waiting for sockets to close - forcing termination",
+                        pid=self.pid,
+                        num_open_sockets=self._num_open_sockets)
+                # Force close all sockets
+                for key in list(self.selector.get_map().values()):
+                    try:
+                        fileobj = key.fileobj
+                        self.selector.unregister(fileobj)
+                        fileobj.close()
+                        self._on_socket_closed(fileobj)
+                    except (ValueError, KeyError):
+                        pass
+                self._num_open_sockets = 0
+                break
+            
             last_heartbeat_ago = time.monotonic() - self._last_successful_heartbeat
             # Monitor the task to see if it's done. Wait in a syscall (`select`) for as long as possible
             # so we notice the subprocess finishing as quick as we can.
             max_wait_time = max(
-                0,  # Make sure this value is never negative,
+                0.1,  # Make sure this value is never negative,
                 min(
                     # Ensure we heartbeat _at most_ 75% through the task instance heartbeat timeout time
                     HEARTBEAT_TIMEOUT - last_heartbeat_ago * 0.75,
@@ -1182,7 +1222,7 @@ def make_buffered_socket_reader(
                 with suppress(StopIteration):
                     gen.send(buffer)
             # Tell loop to close this selector
-            on_close()
+            on_close(sock)
             return False
 
         buffer.extend(read_buffer[:n_received])
@@ -1193,7 +1233,7 @@ def make_buffered_socket_reader(
             try:
                 gen.send(line)
             except StopIteration:
-                on_close()
+                on_close(sock)
                 return False
             buffer = buffer[newline_pos + 1 :]  # Update the buffer with remaining data
 
